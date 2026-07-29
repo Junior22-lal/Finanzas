@@ -354,6 +354,686 @@ async function extraerTextoPDF(file){
   for(let i = 1; i <= pdf.numPages; i++){
     const page = await pdf.getPage(i);
     const content = await page.getTextContent();
+    const items = content.items
+      .filter(it => it.str && it.str.trim())
+      .map(it => ({ str: it.str, x: it.transform[4], y: it.transform[5] }));
+
+    // Agrupar por renglón visual (misma altura y) en vez de confiar en el orden interno del PDF
+    const filas = [];
+    items.forEach(it => {
+      let fila = filas.find(f => Math.abs(f.y - it.y) < 3);
+      if(!fila){ fila = { y: it.y, items: [] }; filas.push(fila); }
+      fila.items.push(it);
+    });
+    filas.sort((a,b) => b.y - a.y);
+    filas.forEach(f => {
+      f.items.sort((a,b) => a.x - b.x);
+      texto += f.items.map(it => it.str).join(" ") + "\n";
+    });
+    texto += "\n";
+  }
+  return texto;
+}
+
+function pareceEncabezadoDeTabla(str){
+  return /\b(Monto|Fecha|D[ií]as|Vence|Estado|Divisa|Semana|Raz[oó]n)\b/i.test(str);
+}
+
+function intentarAutollenar(texto){
+  const datos = {};
+  const lineas = texto.split("\n").map(l => l.trim()).filter(Boolean);
+
+  // Monto: primero busca el renglón "Total" (evitando "Total con letra"), si no, "Total $..."
+  let totalMatch = texto.match(/(?:^|\n)Total(?!\s*con)\s+\$?\s*([\d,]+\.\d{2,3})/im);
+  if(!totalMatch) totalMatch = texto.match(/Total\s*\$?\s*([\d,]+\.\d{2,3})/i);
+  if(totalMatch) datos.monto = parseFloat(totalMatch[1].replace(/,/g, "")).toFixed(2);
+
+  // Divisa: primero busca "Moneda:", si no, cualquier código de 3 letras conocido
+  const monedaMatch = texto.match(/Moneda:?\s*(MXN|USD|EUR)/i);
+  const divisaMatch = monedaMatch || texto.match(/\b(MXN|USD|EUR)\b/);
+  if(divisaMatch) datos.divisa = divisaMatch[1].toUpperCase();
+
+  const centroMatch = texto.match(/Centro de costos:?\s*([^\n]{3,60})/i);
+  if(centroMatch && !pareceEncabezadoDeTabla(centroMatch[1])) datos.centro = centroMatch[1].trim();
+
+  const diasMatch = texto.match(/(\d{1,3})\s*d[ií]as\s*(?:de\s*cr[eé]dito)?/i);
+  if(diasMatch) datos.dias = diasMatch[1];
+
+  // Razón social: primero el patrón "... S.A. de C.V.", si no, la primera línea tipo encabezado (mayúsculas, cerca del inicio)
+  const razonMatch = texto.match(/([A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚÑáéíóúñ.,\-&' ]{3,55}?\bS\.?\s?A\.?(?:\s+de\s+C\.?\s?V\.?)?)\b(?![A-Za-zÁÉÍÓÚÑáéíóúñ])/);
+  if(razonMatch && !pareceEncabezadoDeTabla(razonMatch[1])){
+    datos.razon = razonMatch[1].trim();
+  } else {
+    for(const linea of lineas.slice(0, 10)){
+      if(/^[A-ZÁÉÍÓÚÑ0-9][A-ZÁÉÍÓÚÑ0-9 .,&\-]{4,55}$/.test(linea)
+        && !/^FACTURA$/i.test(linea)
+        && !pareceEncabezadoDeTabla(linea)){
+        datos.razon = linea;
+        break;
+      }
+    }
+  }
+
+  // Fecha: prioriza fecha/hora ISO (CFDI), si no hay usa dd/mm/aaaa
+  const isoMatch = texto.match(/\b(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}/);
+  if(isoMatch){
+    datos.fecha = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  } else {
+    const fechas = texto.match(/\b\d{2}\/\d{2}\/\d{4}\b/g);
+    if(fechas && fechas.length > 0){
+      const [d,m,y] = fechas[0].split("/");
+      datos.fecha = `${y}-${m}-${d}`;
+    }
+  }
+
+  return datos;
+}
+
+async function autollenarDesdeArchivo(file){
+  const status = document.getElementById("doc-status");
+  const esPDF = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+  if(!esPDF){
+    status.textContent = "Archivo adjunto: " + file.name + " (la lectura automática solo funciona con PDF).";
+    return;
+  }
+  status.textContent = "Leyendo datos del PDF…";
+  try{
+    const texto = await extraerTextoPDF(file);
+    const datos = intentarAutollenar(texto);
+    if(datos.razon) document.getElementById("f-razon").value = datos.razon;
+    if(datos.monto) document.getElementById("f-monto").value = datos.monto;
+    if(datos.divisa) document.getElementById("f-divisa").value = datos.divisa;
+    if(datos.centro) document.getElementById("f-centro").value = datos.centro;
+    if(datos.dias) document.getElementById("f-dias").value = datos.dias;
+    if(datos.fecha) document.getElementById("f-fecha").value = datos.fecha;
+    actualizarVencePreview();
+
+    const encontrados = Object.keys(datos).length;
+    status.textContent = encontrados > 0
+      ? "Datos detectados del PDF — revísalos antes de registrar."
+      : "No se pudieron detectar datos automáticamente. Complétalos a mano.";
+  }catch(err){
+    status.textContent = "No se pudo leer el PDF (puede ser una imagen escaneada). Completa los datos a mano.";
+  }
+}
+
+async function fileToDataURL(file){
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+async function agregarFactura(e){
+  e.preventDefault();
+  limpiarError();
+
+  const razonSocial = document.getElementById("f-razon").value.trim();
+  const montoStr = document.getElementById("f-monto").value;
+  const divisa = document.getElementById("f-divisa").value;
+  const centroCosto = document.getElementById("f-centro").value.trim();
+  const fechaFactura = document.getElementById("f-fecha").value;
+  const diasStr = document.getElementById("f-dias").value;
+  const fileInput = document.getElementById("f-documento");
+  const file = fileInput.files[0];
+
+  if(!razonSocial || !montoStr || !centroCosto){
+    mostrarError("Falta razón social, monto o centro de costos.");
+    return;
+  }
+  const monto = parseFloat(montoStr);
+  const dias = parseInt(diasStr || "0", 10);
+  if(isNaN(monto) || monto <= 0){
+    mostrarError("El monto no es válido.");
+    return;
+  }
+  if(file && file.size > 4.5 * 1024 * 1024){
+    mostrarError("El documento es muy grande (máx. ~4.5 MB).");
+    return;
+  }
+  const vencimiento = addDays(parseISODate(fechaFactura), isNaN(dias) ? 0 : dias);
+
+  const nueva = {
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2,6),
+    razonSocial, monto, divisa, centroCosto,
+    diasCredito: isNaN(dias) ? 0 : dias,
+    fechaFactura,
+    fechaVencimiento: toISO(vencimiento),
+    pagada: false,
+    documento: null,
+  };
+
+  if(file){
+    try{
+      const dataUrl = await fileToDataURL(file);
+      await storageAPI.set("doc:" + nueva.id, JSON.stringify({ name: file.name, type: file.type, dataUrl }), false);
+      nueva.documento = { name: file.name, type: file.type };
+    }catch(err){
+      mostrarError("No se pudo guardar el documento adjunto.");
+      return;
+    }
+  }
+
+  facturas.unshift(nueva);
+  guardar();
+
+  document.getElementById("form").reset();
+  document.getElementById("f-fecha").value = toISO(new Date());
+  document.getElementById("f-dias").value = 30;
+  actualizarVencePreview();
+  render();
+}
+
+function togglePagada(id){
+  facturas = facturas.map(f => f.id === id ? { ...f, pagada: !f.pagada } : f);
+  guardar();
+  render();
+}
+async function eliminarFactura(id){
+  const f = facturas.find(x => x.id === id);
+  facturas = facturas.filter(x => x.id !== id);
+  guardar();
+  if(f && f.documento){
+    try{ await storageAPI.delete("doc:" + id, false); }catch(e){ /* ya no existía */ }
+  }
+  render();
+}
+async function verDocumento(id){
+  try{
+    const res = await storageAPI.get("doc:" + id, false);
+    if(res && res.value){
+      const doc = JSON.parse(res.value);
+      const link = document.createElement("a");
+      link.href = doc.dataUrl;
+      link.download = doc.name;
+      link.target = "_blank";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
+  }catch(e){
+    mostrarError("No se pudo abrir el documento.");
+  }
+}
+
+function render(){
+  renderSummary();
+  renderWeeks();
+}
+
+function renderSummary(){
+  const porDivisa = {};
+  let vencidas = 0, porVencer = 0, pendientes = 0;
+  facturas.forEach(f => {
+    if(!f.pagada){
+      porDivisa[f.divisa] = (porDivisa[f.divisa] || 0) + f.monto;
+      const e = estadoDe(f).label;
+      if(e === "Vencida") vencidas++;
+      else if(e === "Por vencer") porVencer++;
+      else pendientes++;
+    }
+  });
+
+  const montosHtml = Object.keys(porDivisa).length === 0
+    ? `<div style="font-family:var(--mono); margin-top:4px;">—</div>`
+    : Object.entries(porDivisa).map(([div, monto]) =>
+        `<div style="font-family:var(--mono); font-size:0.95rem; margin-top:2px;">${div} ${monto.toLocaleString("es-MX",{minimumFractionDigits:2})}</div>`
+      ).join("");
+
+  document.getElementById("summary").innerHTML = `
+    <div class="card stat" style="background:var(--rust-bg);">
+      <div class="card-label" style="color:var(--rust);">Vencidas</div>
+      <div class="card-value" style="color:var(--rust);">${vencidas}</div>
+    </div>
+    <div class="card stat" style="background:var(--gold-bg);">
+      <div class="card-label" style="color:var(--gold);">Por vencer (7 días)</div>
+      <div class="card-value" style="color:var(--gold);">${porVencer}</div>
+    </div>
+    <div class="card stat" style="background:var(--navy-bg);">
+      <div class="card-label" style="color:var(--navy);">Pendientes</div>
+      <div class="card-value" style="color:var(--navy);">${pendientes}</div>
+    </div>
+    <div class="card">
+      <div class="card-label" style="color:var(--ink-muted);">Monto por cobrar</div>
+      ${montosHtml}
+    </div>
+  `;
+}
+
+function renderWeeks(){
+  const soloConDatos = document.getElementById("solo-con-datos").checked;
+  document.getElementById("weeks-title").textContent = "Vencimientos por semana — " + YEAR;
+
+  const total = totalSemanasDelAnio(YEAR);
+  const porSemana = {};
+  for(let w=1; w<=total; w++) porSemana[w] = [];
+  facturas.forEach(f => {
+    const { week, year } = getISOWeek(parseISODate(f.fechaVencimiento));
+    if(year === YEAR){
+      if(!porSemana[week]) porSemana[week] = [];
+      porSemana[week].push(f);
+    }
+  });
+  Object.values(porSemana).forEach(list => list.sort((a,b) => a.fechaVencimiento.localeCompare(b.fechaVencimiento)));
+
+  const semanaActual = getISOWeek(new Date()).week;
+  const list = document.getElementById("weeks-list");
+  list.innerHTML = "";
+
+  let huboAlguna = false;
+
+  for(let w=1; w<=total; w++){
+    const lista = porSemana[w] || [];
+    if(soloConDatos && lista.length === 0) continue;
+    huboAlguna = true;
+
+    const monday = mondayOfISOWeek(w, YEAR);
+    const sunday = addDays(monday, 6);
+    const isActual = w === semanaActual;
+    const isOpen = expandidas.hasOwnProperty(w) ? expandidas[w] : isActual;
+
+    const weekDiv = document.createElement("div");
+    weekDiv.className = "week";
+
+    const headerDiv = document.createElement("div");
+    headerDiv.className = "week-header" + (isActual ? " actual" : "");
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.className = "week-toggle";
+    toggleBtn.innerHTML = `<span>Semana ${w} · ${fmtShort(monday)} – ${fmtShort(sunday)}${isActual ? "  (actual)" : ""}</span>
+      <span class="week-count">${lista.length} ${lista.length === 1 ? "factura" : "facturas"}</span>`;
+    toggleBtn.onclick = () => { expandidas[w] = !isOpen; render(); };
+    headerDiv.appendChild(toggleBtn);
+
+    if(lista.length > 0){
+      const dlWrap = document.createElement("div");
+      dlWrap.className = "week-downloads";
+      const btnXls = document.createElement("button");
+      btnXls.className = "dl-btn"; btnXls.type = "button"; btnXls.textContent = "Excel";
+      btnXls.onclick = (ev) => { ev.stopPropagation(); exportSemanaExcel(w, lista, monday, sunday); };
+      const btnPdf = document.createElement("button");
+      btnPdf.className = "dl-btn"; btnPdf.type = "button"; btnPdf.textContent = "PDF";
+      btnPdf.onclick = (ev) => { ev.stopPropagation(); exportSemanaPDF(w, lista, monday, sunday); };
+      dlWrap.appendChild(btnXls);
+      dlWrap.appendChild(btnPdf);
+      headerDiv.appendChild(dlWrap);
+    }
+    weekDiv.appendChild(headerDiv);
+
+    if(isOpen && lista.length > 0){
+      lista.forEach(f => {
+        const est = estadoDe(f);
+        const row = document.createElement("div");
+        row.className = "invoice-row";
+        row.innerHTML = `
+          <div class="inv-main">
+            <div class="rs">${escapeHtml(f.razonSocial)}</div>
+            <div class="cc">${escapeHtml(f.centroCosto)}</div>
+          </div>
+          <div class="inv-monto">${f.divisa} ${f.monto.toLocaleString("es-MX",{minimumFractionDigits:2})}</div>
+          <div class="inv-fecha">vence ${f.fechaVencimiento} · ${f.diasCredito}d</div>
+          <span class="badge" style="background:${est.bg}; color:${est.color};">${est.label}</span>
+          ${f.documento ? `<button class="action-btn btn-pagar" data-id="${f.id}" data-action="verdoc" title="${escapeHtml(f.documento.name)}">📎 Ver documento</button>` : ""}
+          <button class="action-btn btn-pagar" data-id="${f.id}" data-action="pagar">${f.pagada ? "Marcar pendiente" : "Marcar pagada"}</button>
+          <button class="action-btn btn-borrar" data-id="${f.id}" data-action="borrar">Eliminar</button>
+        `;
+        weekDiv.appendChild(row);
+      });
+    }
+    list.appendChild(weekDiv);
+  }
+
+  list.querySelectorAll("[data-action='pagar']").forEach(b => b.onclick = () => togglePagada(b.dataset.id));
+  list.querySelectorAll("[data-action='borrar']").forEach(b => b.onclick = () => eliminarFactura(b.dataset.id));
+  list.querySelectorAll("[data-action='verdoc']").forEach(b => b.onclick = () => verDocumento(b.dataset.id));
+
+  document.getElementById("empty-msg").style.display = facturas.length === 0 ? "block" : "none";
+}
+
+function filaExport(f){
+  return {
+    "Razón social": f.razonSocial,
+    "Centro de costos": f.centroCosto,
+    "Monto": f.monto,
+    "Divisa": f.divisa,
+    "Fecha factura": f.fechaFactura,
+    "Días de crédito": f.diasCredito,
+    "Fecha vencimiento": f.fechaVencimiento,
+    "Estado": estadoDe(f).label,
+  };
+}
+
+function exportSemanaExcel(weekNum, lista, monday, sunday){
+  const ws = XLSX.utils.json_to_sheet(lista.map(filaExport));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Semana " + weekNum);
+  XLSX.writeFile(wb, `facturas_semana_${weekNum}_${YEAR}.xlsx`);
+}
+
+function exportSemanaPDF(weekNum, lista, monday, sunday){
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF();
+  doc.setFontSize(13);
+  doc.text(`Facturas — Semana ${weekNum} (${fmtShort(monday)} – ${fmtShort(sunday)}) ${YEAR}`, 14, 15);
+  doc.autoTable({
+    startY: 20,
+    head: [["Razón social","Centro de costos","Monto","Fecha factura","Días","Vence","Estado"]],
+    body: lista.map(f => [
+      f.razonSocial, f.centroCosto, `${f.divisa} ${f.monto.toFixed(2)}`,
+      f.fechaFactura, String(f.diasCredito), f.fechaVencimiento, estadoDe(f).label
+    ]),
+    styles: { fontSize: 8 },
+    headStyles: { fillColor: [36,51,73] },
+  });
+  doc.save(`facturas_semana_${weekNum}_${YEAR}.pdf`);
+}
+
+function exportTodoExcel(){
+  if(facturas.length === 0) return;
+  const ordenadas = [...facturas].sort((a,b) => a.fechaVencimiento.localeCompare(b.fechaVencimiento));
+  const ws = XLSX.utils.json_to_sheet(ordenadas.map(f => ({
+    "Semana": getISOWeek(parseISODate(f.fechaVencimiento)).week,
+    ...filaExport(f)
+  })));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Facturas " + YEAR);
+  XLSX.writeFile(wb, `facturas_${YEAR}.xlsx`);
+}
+
+function exportTodoPDF(){
+  if(facturas.length === 0) return;
+  const ordenadas = [...facturas].sort((a,b) => a.fechaVencimiento.localeCompare(b.fechaVencimiento));
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF();
+  doc.setFontSize(14);
+  doc.text(`Facturas — año ${YEAR}`, 14, 15);
+  doc.autoTable({
+    startY: 20,
+    head: [["Sem.","Razón social","Centro de costos","Monto","Fecha factura","Días","Vence","Estado"]],
+    body: ordenadas.map(f => [
+      String(getISOWeek(parseISODate(f.fechaVencimiento)).week),
+      f.razonSocial, f.centroCosto, `${f.divisa} ${f.monto.toFixed(2)}`,
+      f.fechaFactura, String(f.diasCredito), f.fechaVencimiento, estadoDe(f).label
+    ]),
+    styles: { fontSize: 7.5 },
+    headStyles: { fillColor: [36,51,73] },
+  });
+  doc.save(`facturas_${YEAR}.pdf`);
+}
+
+function escapeHtml(str){
+  const div = document.createElement("div");
+  div.textContent = str;
+  return div.innerHTML;
+}
+
+document.getElementById("form").addEventListener("submit", agregarFactura);
+document.getElementById("f-fecha").addEventListener("change", actualizarVencePreview);
+document.getElementById("f-dias").addEventListener("input", actualizarVencePreview);
+document.getElementById("f-documento").addEventListener("change", (e) => {
+  const file = e.target.files[0];
+  if(file) autollenarDesdeArchivo(file);
+  else document.getElementById("doc-status").textContent = "";
+});
+document.getElementById("btn-ejemplo").addEventListener("click", llenarEjemplo);
+document.getElementById("solo-con-datos").addEventListener("change", render);
+document.getElementById("btn-todo-excel").addEventListener("click", exportTodoExcel);
+document.getElementById("btn-todo-pdf").addEventListener("click", exportTodoPDF);
+
+cargar();
+</script>
+</body>
+</html>
+  .btn-borrar{ background:var(--rust-bg); color:var(--rust); }
+
+  .empty-msg{ color:var(--ink-muted); margin-top:20px; }
+  .loading{ min-height:100vh; display:flex; align-items:center; justify-content:center; font-family:var(--serif); color:var(--ink-muted); }
+</style>
+</head>
+<body>
+
+<div id="loading" class="loading">Cargando control de facturas…</div>
+
+<div class="wrap" id="app" style="display:none;">
+  <header>
+    <div class="row">
+      <h1>Control de Facturas</h1>
+      <span class="libro" id="libro-year"></span>
+    </div>
+    <p>Registro de facturas, centros de costos y vencimientos, organizado por semana.</p>
+  </header>
+
+  <div class="summary" id="summary"></div>
+
+  <form id="form">
+    <div class="form-head">
+      <h2>Ingresar factura</h2>
+      <button type="button" class="btn-ejemplo" id="btn-ejemplo">Generar factura de ejemplo</button>
+    </div>
+
+    <div class="grid">
+      <div>
+        <label>Razón social</label>
+        <input id="f-razon" placeholder="Nombre de la empresa emisora">
+      </div>
+      <div class="subgrid">
+        <div>
+          <label>Monto a pagar</label>
+          <input id="f-monto" type="number" step="0.01" placeholder="0.00">
+        </div>
+        <div>
+          <label>Divisa</label>
+          <select id="f-divisa">
+            <option value="MXN">MXN</option>
+            <option value="USD">USD</option>
+            <option value="EUR">EUR</option>
+          </select>
+        </div>
+      </div>
+      <div>
+        <label>Centro de costos</label>
+        <input id="f-centro" list="centros" placeholder="Ej. Planta Chihuahua">
+        <datalist id="centros">
+          <option value="Planta Chihuahua">
+          <option value="Planta Guadalajara">
+          <option value="Planta Monterrey">
+          <option value="Oficina Corporativa">
+          <option value="Logística">
+          <option value="Almacén">
+        </datalist>
+      </div>
+      <div class="subgrid">
+        <div>
+          <label>Fecha de factura</label>
+          <input id="f-fecha" type="date">
+        </div>
+        <div>
+          <label>Días de crédito</label>
+          <input id="f-dias" type="number" placeholder="30" value="30">
+        </div>
+      </div>
+      <div style="grid-column: 1 / -1;">
+        <label>Documento de la factura (PDF u otro formato, opcional)</label>
+        <input id="f-documento" type="file">
+        <div id="doc-status" style="font-family:var(--mono); font-size:0.8rem; color:var(--ink-muted); margin-top:6px;"></div>
+      </div>
+    </div>
+
+    <div class="vence-preview" id="vence-preview"></div>
+    <div class="error" id="error" style="display:none;"></div>
+    <button type="submit">Registrar factura</button>
+  </form>
+
+  <div class="weeks-head">
+    <h2 id="weeks-title">Vencimientos por semana</h2>
+    <label class="toggle">
+      <input type="checkbox" id="solo-con-datos" checked>
+      Solo semanas con facturas
+    </label>
+  </div>
+
+  <div class="download-all" style="margin-bottom:16px;">
+    <button type="button" class="dl-btn-main" id="btn-todo-excel">Descargar todo el año (Excel)</button>
+    <button type="button" class="dl-btn-main" id="btn-todo-pdf">Descargar todo el año (PDF)</button>
+  </div>
+
+  <div id="weeks-list"></div>
+  <p class="empty-msg" id="empty-msg" style="display:none;">
+    Aún no hay facturas registradas. Usa "Generar factura de ejemplo" para probar cómo funciona.
+  </p>
+</div>
+
+<script>
+const MESES = ["ene","feb","mar","abr","may","jun","jul","ago","sep","oct","nov","dic"];
+const CENTROS = ["Planta Chihuahua","Planta Guadalajara","Planta Monterrey","Oficina Corporativa","Logística","Almacén"];
+const DIVISAS = ["MXN","USD","EUR"];
+const RAZONES_EJEMPLO = [
+  "Aceros del Norte S.A. de C.V.",
+  "Proveedora Industrial Reyna S.A.",
+  "Componentes Electrónicos del Bajío S.A. de C.V.",
+  "Transportes y Logística Ferrer S.A.",
+  "Insumos Metálicos MTY S.A. de C.V.",
+  "Servicios Integrales Cadena S.A.",
+];
+
+const storageAPI = {
+  async get(key, shared){
+    if(window.storage && typeof window.storage.get === "function"){
+      return await window.storage.get(key, shared);
+    }
+    const val = localStorage.getItem(key);
+    return val === null ? null : { key, value: val, shared };
+  },
+  async set(key, value, shared){
+    if(window.storage && typeof window.storage.set === "function"){
+      return await window.storage.set(key, value, shared);
+    }
+    localStorage.setItem(key, value);
+    return { key, value, shared };
+  },
+  async delete(key, shared){
+    if(window.storage && typeof window.storage.delete === "function"){
+      return await window.storage.delete(key, shared);
+    }
+    localStorage.removeItem(key);
+    return { key, deleted: true, shared };
+  }
+};
+
+let facturas = [];
+let expandidas = {};
+const YEAR = new Date().getFullYear();
+
+function pad(n){ return String(n).padStart(2,"0"); }
+function toISO(d){ return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; }
+function parseISODate(s){ const [y,m,d] = s.split("-").map(Number); return new Date(y, m-1, d); }
+function addDays(date, days){ const d = new Date(date); d.setDate(d.getDate()+days); return d; }
+function fmtShort(d){ return `${pad(d.getDate())} ${MESES[d.getMonth()]}`; }
+
+function getISOWeek(date){
+  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(),0,1));
+  const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
+  return { week: weekNo, year: d.getUTCFullYear() };
+}
+function mondayOfISOWeek(week, year){
+  const simple = new Date(Date.UTC(year, 0, 1 + (week - 1) * 7));
+  const dow = simple.getUTCDay();
+  const monday = new Date(simple);
+  if (dow <= 4) monday.setUTCDate(simple.getUTCDate() - dow + 1);
+  else monday.setUTCDate(simple.getUTCDate() + 8 - dow);
+  return monday;
+}
+function totalSemanasDelAnio(year){
+  return getISOWeek(new Date(Date.UTC(year, 11, 31))).week >= 52 ? 53 : 52;
+}
+
+async function cargar(){
+  try{
+    const res = await storageAPI.get("facturas-control", false);
+    if(res && res.value) facturas = JSON.parse(res.value);
+  }catch(e){
+    // sin datos previos
+  }
+  document.getElementById("loading").style.display = "none";
+  document.getElementById("app").style.display = "block";
+  document.getElementById("libro-year").textContent = "Libro " + YEAR;
+  document.getElementById("f-fecha").value = toISO(new Date());
+  render();
+}
+
+async function guardar(){
+  try{
+    await storageAPI.set("facturas-control", JSON.stringify(facturas), false);
+  }catch(e){
+    mostrarError("No se pudo guardar. Intenta de nuevo.");
+  }
+}
+
+function estadoDe(f){
+  if(f.pagada) return { label:"Pagada", color:"var(--green)", bg:"var(--green-bg)" };
+  const hoy = new Date(); hoy.setHours(0,0,0,0);
+  const venc = parseISODate(f.fechaVencimiento);
+  const diff = Math.round((venc - hoy) / 86400000);
+  if(diff < 0) return { label:"Vencida", color:"var(--rust)", bg:"var(--rust-bg)" };
+  if(diff <= 7) return { label:"Por vencer", color:"var(--gold)", bg:"var(--gold-bg)" };
+  return { label:"Pendiente", color:"var(--navy)", bg:"var(--navy-bg)" };
+}
+
+function mostrarError(msg){
+  const el = document.getElementById("error");
+  el.textContent = msg;
+  el.style.display = "block";
+}
+function limpiarError(){
+  document.getElementById("error").style.display = "none";
+}
+
+function actualizarVencePreview(){
+  const fecha = document.getElementById("f-fecha").value;
+  const dias = parseInt(document.getElementById("f-dias").value || "0", 10);
+  const el = document.getElementById("vence-preview");
+  if(fecha && !isNaN(dias)){
+    const venc = addDays(parseISODate(fecha), dias);
+    el.textContent = "Vence: " + toISO(venc);
+  }else{
+    el.textContent = "";
+  }
+}
+
+function llenarEjemplo(){
+  const razon = RAZONES_EJEMPLO[Math.floor(Math.random()*RAZONES_EJEMPLO.length)];
+  const centro = CENTROS[Math.floor(Math.random()*CENTROS.length)];
+  const divisa = DIVISAS[Math.floor(Math.random()*DIVISAS.length)];
+  const dias = [15,30,45,60][Math.floor(Math.random()*4)];
+  const monto = (Math.random()*45000 + 1500).toFixed(2);
+  const atras = Math.floor(Math.random()*40);
+  const fecha = addDays(new Date(), -atras);
+
+  document.getElementById("f-razon").value = razon;
+  document.getElementById("f-monto").value = monto;
+  document.getElementById("f-divisa").value = divisa;
+  document.getElementById("f-centro").value = centro;
+  document.getElementById("f-dias").value = dias;
+  document.getElementById("f-fecha").value = toISO(fecha);
+  actualizarVencePreview();
+}
+
+if(window.pdfjsLib){
+  pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+}
+
+async function extraerTextoPDF(file){
+  const buffer = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
+  let texto = "";
+  for(let i = 1; i <= pdf.numPages; i++){
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
     content.items.forEach(it => {
       texto += it.str + (it.hasEOL ? "\n" : " ");
     });
